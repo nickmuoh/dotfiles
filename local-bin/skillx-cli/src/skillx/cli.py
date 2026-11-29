@@ -1,25 +1,28 @@
-"""Vendored command parser from ReceiptAnalyzerPipeline/anarcpt/cli.py."""
+"""Argparse CLI w/ color support and subcommand decorators."""
 
 import re
 from argparse import Action
 from argparse import ArgumentParser as BaseArgParser
+from collections.abc import Callable, Sequence
 from enum import Enum
 from functools import wraps
 from inspect import signature
-from typing import Any, Callable, Generic, NoReturn, Optional, Sequence, TypeVar
+from types import FunctionType
+from typing import Any, Generic, NamedTuple, NoReturn, ParamSpec
 
-F = TypeVar("F")
-ArgParseCallable = Callable[..., object]
+P = ParamSpec("P")
+
+type ArgParseCallable = FunctionType
 
 TERM_CODE_REGEX = re.compile(r"\[\d{1,2}m")
 TERM_COLOR_CODE_REGEX = re.compile(r"(.{2})(?=\[\d{1,2}m)")
 
 
-class copy_signature(Generic[F]):  # noqa: N801
-    def __init__(self, target: F) -> None: ...
+class copy_signature(Generic[P]):
+    def __init__(self, target: Callable[P, Any]) -> None: ...
 
-    def __call__(self, wrapped: Callable[..., Any]) -> F:
-        return wrapped  # type: ignore[return-value]
+    def __call__[R](self, wrapped: Callable[..., R]) -> Callable[P, R]:
+        return wrapped
 
 
 class StrEnum(str, Enum):
@@ -40,6 +43,17 @@ class TermColors(StrEnum):
 
 
 CLIArgument = copy_signature(BaseArgParser.add_argument)
+
+
+class Argument(NamedTuple):
+    flags: tuple[str, ...]
+    kwargs: dict[str, Any]
+
+    def __call__(self, func: ArgParseCallable) -> ArgParseCallable:
+        # Decorators apply bottom-up, but argparse displays arguments top-down.
+        metadata = vars(func)
+        metadata["__cli_arguments__"] = (self, *metadata.get("__cli_arguments__", ()))
+        return func
 
 
 class ArgumentParser(BaseArgParser):
@@ -81,7 +95,7 @@ class ArgumentParser(BaseArgParser):
             dest="command", title="available commands", metavar="command [options ...]"
         )
 
-    def command(self, *arguments, help: str = "⎼", parents: Optional[Sequence] = None):
+    def command(self, *arguments, help: str = "⎼", parents: Sequence | None = None):
         parents_ = [] if parents is None else parents
 
         if not hasattr(self, "sub_parser") or getattr(self, "sub_parser", None) is None:
@@ -93,6 +107,7 @@ class ArgumentParser(BaseArgParser):
             group_store: dict[object, Any] = {}
             parameter_names = set(signature(func).parameters)
             func_name = func.__name__.replace("_", "-")
+
             cmd_parser = self.sub_parser.add_parser(
                 func_name, description=func.__doc__, help=help, parents=parents_
             )
@@ -107,7 +122,7 @@ class ArgumentParser(BaseArgParser):
 
                 return func(**command_arguments)
 
-            for args in arguments:
+            for args in (*arguments, *vars(func).get("__cli_arguments__", ())):
                 cmd_args, cmd_kwargs = args
                 cmd_kwargs = cmd_kwargs.copy()
 
@@ -126,15 +141,23 @@ class ArgumentParser(BaseArgParser):
                 else:
                     cmd_parser.add_argument(*cmd_args, **cmd_kwargs)
 
-                cmd_parser.set_defaults(func=wrapper)
+            cmd_parser.set_defaults(func=wrapper)
 
             return wrapper
 
         return decorator
 
+    def add_arguments(self, *arguments: Argument):
+        def decorator(func: ArgParseCallable) -> ArgParseCallable:
+            for argument in reversed(arguments):
+                func = argument(func)
+            return func
+
+        return decorator
+
     @copy_signature(BaseArgParser.add_argument)
-    def argument(self, *args, **kwargs):
-        return args, kwargs
+    def argument(self, *flags: str, **kwargs: Any) -> Argument:
+        return Argument(flags, kwargs)
 
     def bind(self, argument):
         args, kwargs = argument

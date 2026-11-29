@@ -12,24 +12,22 @@ All command entry points in `local-bin/.local/bin/` are executable scripts.
 
 ## skillx
 
-Use `npx skills` for discovery and individual additions, updates, or removals. Use `skillx` to restore and maintain the skills declared in a lockfile.
+Use `npx skills` for discovery and individual additions, updates, or removals. Use `skillx` to verify and sync the skills declared in a lockfile.
 
 | Command | Purpose |
 | --- | --- |
-| `skillx check` | Check that declared skills are available from their sources; does not check installed versions. |
-| `skillx sync` | Install or update declared skills and record ownership, including existing installations it updates. |
-| `skillx repair` | Preview removal of confirmed-invalid lockfile entries; `--yes` applies with a backup. |
-| `skillx adopt --from-lock` | Preview ownership of existing declared skills without reinstalling; `--yes` records it. |
-| `skillx prune` | Preview cleanup of managed skills absent from the lockfile; `--yes` applies. |
+| `skillx check` | Check that declared skills are available from their sources; does not check installed versions or mutate files. |
+| `skillx sync` | Validate all declared skills, install or update them, and record managed ownership automatically. |
+| `skillx sync --prune` | Sync declared skills and remove managed skills absent from the lockfile. |
 
-The default lockfile is `~/.agents/.skill-lock.json`; override it with `--lockfile` or `LOCKFILE`. Ownership is recorded in `~/.agents/.skillx-managed.json`; sync, adopt, and prune accept `--ledger` to select another file.
+The default lockfile is `~/.agents/.skill-lock.json`; override it with `--lockfile` or `LOCKFILE`. Ownership is tracked automatically in `~/.agents/.skillx-managed.json` so `--prune` only removes managed installations and leaves manual or ad-hoc skills untouched.
 
-To retire a managed skill, remove its lockfile entry, preview `skillx prune`, then run `skillx prune --yes`. Direct upstream removal may leave an ownership record that prune can clean up. Keep any separate lockfile in agreement with intentional removals, or sync will reinstall the skill.
+To retire a managed skill, remove its lockfile entry, preview with `skillx sync --prune --dry-run`, then run `skillx sync --prune`. Direct upstream removal may leave a stale ownership record that `skillx sync --prune` cleans up.
 
-Uncertain source failures never justify automatic deletion. Prune leaves unmanaged and ambiguously matched installations alone. Sync and prune attempt rollback if a mutation or ownership update fails; check the reported recovery status after a failure.
+Source checks (and the pre-flight inventory lookup during `--prune`) run concurrently in a bounded thread pool (`max_workers=4`), while live `npx skills` writes run sequentially to avoid lockfile races. Uncertain remote failures and ambiguous ownership block the run before changing any files. Live sync and prune mutations snapshot affected skills and `~/.agents/.skill-lock.json` and attempt rollback if a mutation or ledger update fails.
 
-Use `--dry-run` to preview changes, `--json` for machine-readable reports, `-v` for diagnostics, and `-vv` for tracebacks. See `skillx <command> --help` for options. Exit codes are `0` for success, `1` for drift, blocked operations, or unapplied repair/prune plans, and `2` for usage, configuration, or runtime failures.
+Place options after the subcommand, for example `skillx sync --prune --dry-run`. Use `--dry-run` to preview changes, `-v` for diagnostics on stderr, and `-vv` for tracebacks. See `skillx <command> --help` for options. Exit codes are `0` for success (including `--dry-run`), `1` for drift or blocked operations, and `2` for usage, configuration, or runtime failures.
 
-Source: [`local-bin/skillx-cli`](../local-bin/skillx-cli); [ownership rules](../local-bin/skillx-cli/src/skillx/reconcile.py).
+See the [command definitions](../local-bin/skillx-cli/src/skillx/main.py) and [ownership rules](../local-bin/skillx-cli/src/skillx/reconcile.py) in the source.
 
 Run its tests from the repository root with `PYTHONPATH=local-bin/skillx-cli/src python3 -m unittest discover -s local-bin/skillx-cli/tests`.
