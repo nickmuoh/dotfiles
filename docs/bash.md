@@ -8,6 +8,7 @@ The `bash` package manages `~/.bashrc`, `~/.bash_aliases`, and
 - Interactive Bash uses `LANG=C.UTF-8`, enables completion when system files are present, and prepends `~/.local/bin` to `PATH`.
 - `MICRO_TRUECOLOR=1` is exported.
 - `~/.bash_aliases` defines `bat`, `bathelp`, and a `help()` function that formats command help with `batcat`.
+- `img` displays images inline in Ghostty from a remote Bash shell, including inside tmux. See the [Chafa guide](chafa.md).
 - `claude-usage` runs the current Claude usage tracker; tracker options such as `--today`, `--month current`, and `--budget` are passed through to the script.
 - Starship, fzf, zoxide, and fnm initialize only when their commands or startup files are available.
 - Bash autosuggestions loads from `~/.local/lib/bash-autosuggestions` when installed. Select `bash-autosuggestions` in bootstrap to build the pinned plugin with its Bash and Readline development dependencies; `scripts/setup-tools.sh` owns installation. Suggestions come from command history and can be accepted with the right arrow.
