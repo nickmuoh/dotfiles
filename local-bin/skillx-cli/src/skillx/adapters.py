@@ -9,9 +9,11 @@ import sys
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol, TextIO
+
+DEFAULT_LEDGER = str(Path.home() / ".agents" / ".skillx-managed.json")
+DEFAULT_MAX_WORKERS = 4
 
 
 @dataclass(frozen=True)
@@ -26,7 +28,6 @@ class CommandResult:
 class InstallRequest:
     source: str
     skills: tuple[str, ...]
-    agents: tuple[str, ...]
 
 
 class Mutation:
@@ -59,24 +60,25 @@ class Filesystem(Protocol):
 
     def write_atomic(self, path: str, content: str) -> None: ...
 
-    def copy(self, source: str, destination: str) -> None: ...
-
 
 class Npx(Protocol):
     def inventory(self) -> CommandResult: ...
 
     def enumerate_source(self, source: str) -> CommandResult: ...
 
-    def install_transaction(self, requests: tuple[InstallRequest, ...]) -> Mutation: ...
-
-    def remove_transaction(self, skills: tuple[str, ...]) -> Mutation: ...
+    def sync_transaction(
+        self,
+        requests: tuple[InstallRequest, ...],
+        removals: tuple[str, ...] = (),
+    ) -> Mutation: ...
 
 
 @dataclass
 class Runtime:
     filesystem: Filesystem
     npx: Npx
-    now: Callable[[], str]
+    ledger: str = DEFAULT_LEDGER
+    max_workers: int = DEFAULT_MAX_WORKERS
     stdout: TextIO = field(default_factory=io.StringIO)
     stderr: TextIO = field(default_factory=io.StringIO)
 
@@ -109,9 +111,6 @@ class LocalFilesystem:
             if temporary_path is not None:
                 Path(temporary_path).unlink(missing_ok=True)
 
-    def copy(self, source: str, destination: str) -> None:
-        shutil.copy2(Path(source).expanduser(), Path(destination).expanduser())
-
 
 class SubprocessNpx:
     def __init__(self, *, environment: Mapping[str, str] | None = None) -> None:
@@ -124,13 +123,15 @@ class SubprocessNpx:
         environment: Mapping[str, str] | None = None,
         timeout: int = 120,
     ) -> CommandResult:
+        env = dict(self.environment if environment is None else environment)
+
         try:
             completed = subprocess.run(
                 arguments,
                 check=False,
                 capture_output=True,
                 text=True,
-                env=dict(self.environment if environment is None else environment),
+                env=env,
                 timeout=timeout,
             )
         except FileNotFoundError as error:
@@ -138,9 +139,8 @@ class SubprocessNpx:
         except subprocess.TimeoutExpired as error:
             stdout = error.stdout if isinstance(error.stdout, str) else ""
             stderr = error.stderr if isinstance(error.stderr, str) else ""
-            return CommandResult(
-                124, stdout, stderr or f"command timed out after {timeout}s"
-            )
+            message = stderr or f"command timed out after {timeout}s"
+            return CommandResult(124, stdout, message)
 
         return CommandResult(completed.returncode, completed.stdout, completed.stderr)
 
@@ -148,34 +148,36 @@ class SubprocessNpx:
         return self._run(["npx", "skills", "ls", "-g", "--json"])
 
     def enumerate_source(self, source: str) -> CommandResult:
-        with tempfile.TemporaryDirectory(prefix="skillx-validation-") as temporary_home:
+        with tempfile.TemporaryDirectory(prefix="skillx-validation-") as temp_home:
             environment = dict(self.environment)
             environment.update(
                 {
-                    "HOME": temporary_home,
-                    "XDG_CONFIG_HOME": f"{temporary_home}/.config",
-                    "XDG_CACHE_HOME": f"{temporary_home}/.cache",
-                    "npm_config_cache": f"{temporary_home}/.npm",
+                    "HOME": temp_home,
+                    "XDG_CONFIG_HOME": f"{temp_home}/.config",
+                    "XDG_CACHE_HOME": f"{temp_home}/.cache",
+                    "npm_config_cache": f"{temp_home}/.npm",
                     "NO_COLOR": "1",
                     "CI": "1",
                 }
             )
 
             return self._run(
-                ["npx", "skills", "add", source, "--list"], environment=environment
+                ["npx", "skills", "add", source, "--list"],
+                environment=environment,
             )
 
     @staticmethod
     def _install_arguments(request: InstallRequest) -> list[str]:
-        source, skills, agents = request.source, request.skills, request.agents
-        arguments = ["npx", "skills", "add", source, "-g", "-y"]
-
-        if agents:
-            arguments.extend(["--agent", *agents])
-
-        arguments.extend(["--skill", *skills])
-
-        return arguments
+        return [
+            "npx",
+            "skills",
+            "add",
+            request.source,
+            "-g",
+            "-y",
+            "--skill",
+            *request.skills,
+        ]
 
     @staticmethod
     def _sanitize_name(name: str) -> str:
@@ -184,17 +186,21 @@ class SubprocessNpx:
 
         return sanitized[:255] or "unnamed-skill"
 
+    def _home(self) -> Path:
+        return Path(self.environment.get("HOME", str(Path.home()))).expanduser()
+
+    def _skill_path(self, skill: str) -> Path:
+        return self._home() / ".agents" / "skills" / self._sanitize_name(skill)
+
     def _snapshot(
         self, skills: tuple[str, ...]
     ) -> tuple[tempfile.TemporaryDirectory[str], dict[str, Path | None], Path | None]:
         temporary = tempfile.TemporaryDirectory(prefix="skillx-rollback-")
         snapshot_root = Path(temporary.name)
-        home = Path(self.environment.get("HOME", str(Path.home()))).expanduser()
-
         snapshots: dict[str, Path | None] = {}
 
         for skill in skills:
-            live_path = home / ".agents" / "skills" / self._sanitize_name(skill)
+            live_path = self._skill_path(skill)
 
             if not live_path.exists() and not live_path.is_symlink():
                 snapshots[skill] = None
@@ -210,7 +216,7 @@ class SubprocessNpx:
 
             snapshots[skill] = backup
 
-        live_lock = home / ".agents" / ".skill-lock.json"
+        live_lock = self._home() / ".agents" / ".skill-lock.json"
         lock_backup: Path | None = None
 
         if live_lock.exists():
@@ -225,14 +231,20 @@ class SubprocessNpx:
         snapshots: dict[str, Path | None],
         lock_backup: Path | None,
     ) -> None:
-        if skills:
-            removed = self._run(["npx", "skills", "remove", *skills, "-g", "-y"])
+        present: list[str] = []
+
+        for skill in skills:
+            live_path = self._skill_path(skill)
+
+            if live_path.exists() or live_path.is_symlink():
+                present.append(skill)
+
+        if present:
+            removed = self._run(["npx", "skills", "remove", *present, "-g", "-y"])
 
             if removed.returncode != 0:
-                raise OSError(
-                    "rollback cleanup failed: "
-                    + (removed.stderr.strip() or removed.stdout.strip())
-                )
+                detail = removed.stderr.strip() or removed.stdout.strip()
+                raise OSError(f"rollback cleanup failed: {detail}")
 
         for skill, backup in snapshots.items():
             if backup is None:
@@ -243,48 +255,27 @@ class SubprocessNpx:
             )
 
             if restored.returncode != 0:
-                raise OSError(
-                    f"rollback restore failed for {skill}: "
-                    + (restored.stderr.strip() or restored.stdout.strip())
-                )
+                detail = restored.stderr.strip() or restored.stdout.strip()
+                raise OSError(f"rollback restore failed for {skill}: {detail}")
 
-        home = Path(self.environment.get("HOME", str(Path.home()))).expanduser()
-        live_lock = home / ".agents" / ".skill-lock.json"
+        live_lock = self._home() / ".agents" / ".skill-lock.json"
 
         if lock_backup is None:
             live_lock.unlink(missing_ok=True)
-        else:
-            live_lock.parent.mkdir(parents=True, exist_ok=True)
-            temporary_lock = live_lock.with_name(f".{live_lock.name}.skillx-rollback")
-            shutil.copy2(lock_backup, temporary_lock)
-            os.replace(temporary_lock, live_lock)
+            return
 
-    def install_transaction(self, requests: tuple[InstallRequest, ...]) -> Mutation:
-        all_skills = tuple(skill for request in requests for skill in request.skills)
+        live_lock.parent.mkdir(parents=True, exist_ok=True)
+        temp_lock = live_lock.with_name(f".{live_lock.name}.skillx-rollback")
+        shutil.copy2(lock_backup, temp_lock)
+        os.replace(temp_lock, live_lock)
 
-        with tempfile.TemporaryDirectory(
-            prefix="skillx-install-stage-"
-        ) as staging_root:
-            for index, request in enumerate(requests):
-                staging_home = Path(staging_root) / str(index)
-                staging_home.mkdir()
-                environment = dict(self.environment)
-                environment.update(
-                    {
-                        "HOME": str(staging_home),
-                        "XDG_CONFIG_HOME": str(staging_home / ".config"),
-                        "XDG_CACHE_HOME": str(staging_home / ".cache"),
-                        "npm_config_cache": str(staging_home / ".npm"),
-                        "NO_COLOR": "1",
-                        "CI": "1",
-                    }
-                )
-                staged = self._run(
-                    self._install_arguments(request), environment=environment
-                )
-
-                if staged.returncode != 0:
-                    return Mutation(staged)
+    def sync_transaction(
+        self,
+        requests: tuple[InstallRequest, ...],
+        removals: tuple[str, ...] = (),
+    ) -> Mutation:
+        install_skills = [skill for request in requests for skill in request.skills]
+        all_skills = tuple(dict.fromkeys([*install_skills, *removals]))
 
         temporary, snapshots, lock_backup = self._snapshot(all_skills)
         result = CommandResult(0, "", "")
@@ -295,22 +286,11 @@ class SubprocessNpx:
             if result.returncode != 0:
                 break
 
+        if result.returncode == 0 and removals:
+            result = self._run(["npx", "skills", "remove", *removals, "-g", "-y"])
+
         def rollback() -> None:
             self._restore(all_skills, snapshots, lock_backup)
-            temporary.cleanup()
-
-        return Mutation(
-            result,
-            commit=temporary.cleanup,
-            rollback=rollback,
-        )
-
-    def remove_transaction(self, skills: tuple[str, ...]) -> Mutation:
-        temporary, snapshots, lock_backup = self._snapshot(skills)
-        result = self._run(["npx", "skills", "remove", *skills, "-g", "-y"])
-
-        def rollback() -> None:
-            self._restore(skills, snapshots, lock_backup)
             temporary.cleanup()
 
         return Mutation(
@@ -324,7 +304,8 @@ def default_runtime() -> Runtime:
     return Runtime(
         filesystem=LocalFilesystem(),
         npx=SubprocessNpx(),
-        now=lambda: datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"),
+        ledger=DEFAULT_LEDGER,
+        max_workers=DEFAULT_MAX_WORKERS,
         stdout=sys.stdout,
         stderr=sys.stderr,
     )
