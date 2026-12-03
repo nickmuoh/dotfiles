@@ -8,6 +8,22 @@ help() {
   "$@" --help 2>&1 | bathelp
 }
 
+img() {
+  local -a options=(-f kitty)
+
+  if ! command -v chafa >/dev/null 2>&1; then
+    printf 'img: install Chafa with bootstrap --package chafa\n' >&2
+    return 127
+  fi
+
+  if [[ -n ${TMUX_PANE:-} ]]; then
+    tmux set-option -p -t "$TMUX_PANE" allow-passthrough on || return
+    options+=(--passthrough tmux)
+  fi
+
+  command chafa "${options[@]}" "$@"
+}
+
 #
 # batlog
 #

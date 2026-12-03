@@ -42,6 +42,7 @@ REGISTRY_UNIT_IDS=(
   git
   curl
   bat
+  chafa
   jq
   adb
   yq
@@ -202,6 +203,12 @@ registry_load_unit() {
     REGISTRY_ID=bat
     REGISTRY_INSTALL_METHOD=apt
     REGISTRY_INSTALL_NAMES=(bat)
+    ;;
+
+  chafa)
+    REGISTRY_ID=chafa
+    REGISTRY_INSTALL_METHOD=apt
+    REGISTRY_INSTALL_NAMES=(chafa)
     ;;
 
   # Apt-only unit: canonical ID, distribution package, and no Stow ownership.
